@@ -4,17 +4,20 @@ import re
 from dataclasses import dataclass
 from datetime import date
 from io import BytesIO
+from pathlib import Path
 
+import chromadb
+import ollama
 import streamlit as st
 from dotenv import load_dotenv
 from openai import OpenAI
 from pypdf import PdfReader
-from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
 
 load_dotenv()
 
 MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
+EMBEDDING_MODEL = os.getenv("OLLAMA_EMBEDDING_MODEL", "embeddinggemma")
+VECTOR_DB_PATH = Path(__file__).resolve().parent / "vector_db"
 MIN_RELEVANCE = 0.05
 
 # with st.sidebar:
@@ -77,33 +80,68 @@ def extract_chunks(pdf_bytes, chunk_size=900, overlap=150):
     return chunks
 
 
+def embed_texts(texts):
+    response = ollama.embed(
+        model=EMBEDDING_MODEL,
+        input=texts,
+    )
+    return response["embeddings"]
+
+
 class PolicyRAG:
     def __init__(self, pdf_bytes):
         self.chunks = extract_chunks(pdf_bytes)
-        self.vectorizer = TfidfVectorizer(
-            stop_words="english",
-            ngram_range=(1, 2)
+        self.collection = self._build_collection(pdf_bytes)
+
+    def _build_collection(self, pdf_bytes):
+        VECTOR_DB_PATH.mkdir(parents=True, exist_ok=True)
+        client = chromadb.PersistentClient(path=str(VECTOR_DB_PATH))
+
+        collection_name = f"policy_{hashlib.sha256(pdf_bytes).hexdigest()[:12]}"
+        collection = client.get_or_create_collection(
+            name=collection_name,
+            metadata={"hnsw:space": "cosine"},
         )
-        self.index = self.vectorizer.fit_transform(
-            chunk.text for chunk in self.chunks
-        )
+
+        if collection.count() == 0:
+            texts = [chunk.text for chunk in self.chunks]
+            embeddings = embed_texts(texts)
+
+            collection.add(
+                ids=[f"chunk_{i}" for i in range(len(self.chunks))],
+                embeddings=embeddings,
+                documents=texts,
+                metadatas=[
+                    {"page": chunk.page, "chunk": chunk.chunk}
+                    for chunk in self.chunks
+                ],
+            )
+
+        return collection
 
     def retrieve(self, query, top_k=5):
-        query_vector = self.vectorizer.transform([query])
-        scores = cosine_similarity(query_vector, self.index).ravel()
+        query_embedding = embed_texts([query])[0]
+        results = self.collection.query(
+            query_embeddings=[query_embedding],
+            n_results=top_k,
+            include=["documents", "metadatas", "distances"],
+        )
 
-        best_indexes = scores.argsort()[::-1][:top_k]
+        matches = []
+        documents = results.get("documents", [[]])[0]
+        metadatas = results.get("metadatas", [[]])[0]
+        distances = results.get("distances", [[]])[0]
 
-        return [
-            Evidence(
-                self.chunks[i].page,
-                self.chunks[i].chunk,
-                self.chunks[i].text,
-                float(scores[i])
-            )
-            for i in best_indexes
-            if scores[i] >= MIN_RELEVANCE
-        ]
+        for document, metadata, distance in zip(documents, metadatas, distances):
+            score = max(0.0, 1.0 - float(distance))
+            if score < MIN_RELEVANCE:
+                continue
+
+            page = int(metadata.get("page", 1))
+            chunk_no = int(metadata.get("chunk", 1))
+            matches.append(Evidence(page, chunk_no, document, float(score)))
+
+        return matches
 
 
 @st.cache_resource
